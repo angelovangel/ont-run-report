@@ -209,6 +209,8 @@ def process_row(raw, source_file):
         "source_file":   source_file,
     }
     rec["run_start_dt"] = _parse_dt(rec["run_start_raw"])
+    # Anything SMRT Link did not mark "Complete" (Failed, Aborted, ...) is shown as failed.
+    rec["failed"] = bool(rec["status"]) and rec["status"].lower() != "complete"
     rec["acquisition_no"] = _int(raw.get("Use"))
     rec["multi_use"] = (raw.get("Is Multi-Use Cell") or "").strip().upper() == "TRUE"
 
@@ -232,14 +234,17 @@ def load_all_cells(paths):
         rows = parse_qc_csv(path)
         for raw in rows:
             rec = process_row(raw, Path(path).name)
-            dedup_key = (rec["run_id"], rec["well"]) if rec["run_id"] else None
+            # A well can hold several acquisitions (uses of a multi-use SMRT Cell)
+            # in one run, so the use number is part of the key.
+            dedup_key = ((rec["run_id"], rec["well"], rec["cell_id"], rec["acquisition_no"])
+                         if rec["run_id"] else None)
             if dedup_key and dedup_key in seen:
                 continue
             if dedup_key:
                 seen.add(dedup_key)
             cells.append(rec)
 
-    cells.sort(key=lambda r: (r["run_start_dt"] or datetime.min, r["well"]))
+    cells.sort(key=lambda r: (r["run_start_dt"] or datetime.min, r["acquisition_no"] or 0, r["well"]))
 
     # Labels ("<run date> <well>") name an acquisition in the charts and must be
     # unique: when two runs share a date, use the full run name instead.
@@ -249,6 +254,13 @@ def load_all_cells(paths):
     for rec in cells:
         if len(short[rec["label"]]) > 1:
             rec["label"] = f"{rec['run_name']} {rec['well']}".strip()
+    # Several uses of a SMRT Cell in the same run and well: add the use number.
+    per_label = {}
+    for rec in cells:
+        per_label[rec["label"]] = per_label.get(rec["label"], 0) + 1
+    for rec in cells:
+        if per_label[rec["label"]] > 1 and rec["acquisition_no"] is not None:
+            rec["label"] = f"{rec['label']} use {rec['acquisition_no']}"
     return cells
 
 
@@ -680,6 +692,12 @@ def render_table_row(rec, max_read_bp):
             class_parts.append("mini")
             extra = (f' data-csv="{_csv_values(rec, [k for k, _l, _c in LOADING_PARTS])}" '
                      + tip_attr(_loading_tip(rec)))
+        elif col["key"] == "hifi_yield_gb" and rec["failed"] and val is None:
+            # Failed acquisitions have no metrics: say so where the yield would be.
+            cell_content = f'<span class="status-badge failed">{_html_escape(rec["status"])}</span>'
+            extra = " " + tip_attr(tip_html(_html_escape(rec["status"]), text=(
+                "SMRT Link reports this acquisition as " + _html_escape(rec["status"].lower())
+                + "; it has no QC metrics.")))
         elif col["key"] in TAG_KEYS:
             # Tagged so the page can colour the column chosen in "Color by".
             cell_content = f'<span class="tag">{_html_escape(_col_display(rec, col))}</span>'
@@ -690,7 +708,7 @@ def render_table_row(rec, max_read_bp):
         tds.append(f'<td{class_attr}{style_attr} data-value="{_html_escape(data_value)}"{extra}>'
                    f'{cell_content}</td>')
 
-    row_attrs = (f'class="cell-row" '
+    row_attrs = (f'class="cell-row{" failed-row" if rec["failed"] else ""}" '
                 f'data-run="{_html_escape(rec["run_name"])}" '
                 f'data-cell="{_html_escape(rec["cell_id"])}" '
                 f'data-sample="{_html_escape(rec["sample_name"])}" '
@@ -1017,6 +1035,7 @@ def build_chart_payload(cells):
             "run": rec["run_name"],
             "cellId": rec["cell_id"],
             "status": rec["status"],
+            "failed": rec["failed"],
             "colors": rec["colors"],
             "metrics": rec["metrics"],
         })
@@ -1086,6 +1105,10 @@ HTML_TEMPLATE = """\
   #cell-table tbody td:first-child{background:#fff;}
   #cell-table tr.subtotal td:first-child{background:#f8fafc;}
   .tag{display:inline-block;padding:1px 7px;margin:-1px -7px;border-radius:4px;}
+  .status-badge.failed{display:inline-block;padding:0 7px;border-radius:9px;font-weight:600;
+                       color:#b91c1c;background:#fee2e2;}
+  #cell-table tr.failed-row td{background-color:#fef6f6;}
+  .failed-count{color:#b91c1c;font-weight:600;}
   .tag.on{font-weight:600;}
   #demux-table th{cursor:default;}
   #demux-table th:hover{background:#edf2f7;}
@@ -1521,7 +1544,7 @@ _IFRAME_EXTRA = """\
       const g = svg.append('g').attr('class', 'axis').attr('transform', `translate(0,${H})`);
       const mid = d => x(d.label) + x.bandwidth() / 2;
       const use = d => d.metrics.acquisition_no ? ` · use ${d.metrics.acquisition_no}` : '';
-      if (x.step() >= 84) {
+      if (x.step() >= 100) {   // room for "EA383475 · use 2" side by side
         data.forEach(d => {
           const t = g.append('text').attr('text-anchor', 'middle').attr('y', 16);
           t.append('tspan').attr('x', mid(d)).style('font-weight', '600').text(d.well || d.label);
@@ -1624,9 +1647,11 @@ BAR_CHART_IFRAME = """\
       const H = 360;
       const svg = appendSvg(totalW, margin, H, legend, 92);
 
-      const data = records.filter(r => r.metrics[metricKey] !== null &&
-                                       r.metrics[metricKey] !== undefined &&
+      // Failed acquisitions have no metrics; they keep their slot with a marker.
+      const data = records.filter(r => (r.failed || (r.metrics[metricKey] !== null &&
+                                       r.metrics[metricKey] !== undefined)) &&
                                        inFilter(r) && !hiddenGroups.has(groupNameOf(r)));
+      const hasVal = d => d.metrics[metricKey] !== null && d.metrics[metricKey] !== undefined;
       if (!data.length) { d3.select('#chart').selectAll('*').remove(); return noDataNote(); }
 
       const x = d3.scaleBand().domain(data.map(d => d.label)).range([0, W]).padding(0.3);
@@ -1641,7 +1666,18 @@ BAR_CHART_IFRAME = """\
       axisLabel(svg, meta.label || metricKey, {transform: 'rotate(-90)', x: -H / 2, y: -55});
 
       const decimals = meta.decimals ?? 2;
-      svg.append('g').selectAll('rect').data(data, d => d.label)
+      svg.append('g').selectAll('text').data(data.filter(d => !hasVal(d)), d => d.label)
+        .join('text')
+        .attr('x', d => x(d.label) + x.bandwidth() / 2).attr('y', H - 6)
+        .attr('text-anchor', 'start')
+        .attr('transform', d => `rotate(-90,${x(d.label) + x.bandwidth() / 2},${H - 6})`)
+        .attr('dy', '0.35em')
+        .style('font-size', '11px').style('font-weight', '600').style('fill', '#b91c1c')
+        .text(d => d.status || 'Failed')
+        .on('mousemove', (event, d) => showTooltip(event, cellTip(d, [
+          ['#b91c1c', 'Status', escTip(d.status || 'Failed')]])))
+        .on('mouseout', hideTooltip);
+      svg.append('g').selectAll('rect').data(data.filter(hasVal), d => d.label)
         .join('rect')
         .attr('class', 'bar')
         .attr('x', d => x(d.label))
@@ -1873,7 +1909,9 @@ SAMPLE_IFRAME = """\
       if (!samples.length) return noDataNote();
       const totalW = chartWidth();
       const narrow = totalW < NARROW;   // panels stacked instead of side by side
-      const labelW = 136, gap = 44, valueW = 74, titleH = 22, axisH = 30;
+      // Wider labels when a "· N failed" note is added to some.
+      const anyFailed = samples.some(s => s.cells.some(c => c.r.failed));
+      const labelW = anyFailed ? 180 : 136, gap = 44, valueW = 74, titleH = 22, axisH = 30;
       const H = samples.length * 36;
       const blockH = titleH + H + axisH;
       const panelW = narrow ? totalW - labelW : (totalW - labelW - gap) / 2;
@@ -1903,12 +1941,15 @@ SAMPLE_IFRAME = """\
           samples.forEach(s => {
             const n = s.cells.length;
             const smrt = new Set(s.cells.map(c => c.r.cellId)).size;
+            const nFailed = s.cells.filter(c => c.r.failed).length;
             const t = g.append('text').attr('x', -10).attr('text-anchor', 'end')
               .attr('y', y(s.name) + y.bandwidth() / 2).style('font-size', '12px').style('fill', '#333');
             t.append('tspan').attr('dy', '-0.1em').text(s.name);
             t.append('tspan').attr('x', -10).attr('dy', '1.15em')
              .style('font-size', '10.5px').style('fill', '#718096')
              .text(`${n} acq. · ${smrt} SMRT Cell${smrt === 1 ? '' : 's'}`);
+            if (nFailed) t.append('tspan').style('font-size', '10.5px').style('fill', '#b91c1c')
+             .style('font-weight', '600').text(` · ${nFailed} failed`);
           });
         }
 
@@ -2171,6 +2212,10 @@ def generate_report(files, title, out_path, demux_files=()):
     # A row is an acquisition: one use of a SMRT Cell (a well in a run).
     counts = (f"{plural(len(cells), 'acquisition')} of {plural(n_smrt, 'SMRT Cell')} "
               f"&middot; {plural(n_samp, 'sample')} &middot; {plural(n_runs, 'run')}")
+    n_failed = sum(1 for c in cells if c["failed"])
+    if n_failed:
+        counts += (f' &middot; <span class="failed-count">{n_failed} failed '
+                   f'acquisition{"" if n_failed == 1 else "s"}</span>')
     print(f"Loaded {plural(len(cells), 'acquisition')} of {plural(n_smrt, 'SMRT Cell')} "
           f"({plural(n_samp, 'sample')}, {plural(n_runs, 'run')}) from {plural(len(files), 'file')}.")
 
