@@ -47,6 +47,20 @@ order the runs are listed. The Nx plot is added when every run has a
 
 ---
 
+#### Automatic reports
+
+`bin/watch-ont-runs.sh DATA_DIR OUT_DIR` writes a report for every finished run
+that doesn't have one yet. Run it from cron:
+
+```cron
+*/10 * * * * flock -n /tmp/ont-watch.lock /path/to/bin/watch-ont-runs.sh /data /data/reports >> "$HOME/ont-watch.log" 2>&1
+```
+
+Runs that finished more than 7 days ago are ignored (change with `MAX_AGE_DAYS`).
+To regenerate a report, delete its HTML file.
+
+---
+
 ### PacBio HiFi mode
 
 Upload one or more `*run-qc-export*.csv` files exported from **SMRT Link** (one file per run / instrument). Multiple files are merged into a single report, which includes:
